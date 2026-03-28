@@ -208,7 +208,7 @@ impl DeviceImpl {
     /// **(Experimental)** Monitors the device for service changed indications.
     pub async fn service_changed_indications(
         &self,
-    ) -> Result<impl Stream<Item = Result<ServicesChangedImpl>> + Send + Unpin + '_> {
+    ) -> Result<impl Stream<Item = Result<crate::ServicesChanged>> + Send + Unpin + '_> {
         if android_api_level() < 31 {
             return Err(crate::Error::new(
                 ErrorKind::NotSupported,
@@ -222,9 +222,9 @@ impl DeviceImpl {
             .subscribe(|| Ok::<_, crate::Error>(()), || ())
             .await?;
         Ok(receiver.map(|_| {
-            Ok(ServicesChangedImpl {
+            Ok(crate::ServicesChanged(ServicesChangedImpl {
                 dev_id: self.id.clone(),
-            })
+            }))
         }))
     }
 

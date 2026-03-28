@@ -8,6 +8,20 @@ pub struct Error {
     message: String,
 }
 
+impl Clone for Error {
+    fn clone(&self) -> Self {
+        Error {
+            kind: self.kind,
+            source: self.source.as_ref().map(|e| {
+                let msg = e.to_string();
+                Box::new(std::io::Error::new(std::io::ErrorKind::Other, msg))
+                    as Box<dyn std::error::Error + Send + Sync + 'static>
+            }),
+            message: self.message.clone(),
+        }
+    }
+}
+
 impl Error {
     pub(crate) fn new<S: ToString>(
         kind: ErrorKind,
