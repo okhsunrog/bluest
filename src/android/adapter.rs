@@ -1,59 +1,89 @@
-use std::collections::HashMap;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+// Some portions of this code is orginally written by <https://github.com/Dirbaio>.
 
-use async_channel::{Receiver, Sender};
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
 use futures_core::Stream;
 use futures_lite::{stream, StreamExt};
-use java_spaghetti::{Arg, ByteArray, Env, Global, Local, Null, PrimitiveArray, VM};
+use java_spaghetti::{ByteArray, Env, Global, Local, Null, Ref};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use super::bindings::android::bluetooth::le::{BluetoothLeScanner, ScanResult, ScanSettings, ScanSettings_Builder};
-use super::bindings::android::bluetooth::{BluetoothAdapter, BluetoothManager};
-use super::bindings::android::os::ParcelUuid;
-use super::bindings::com::github::alexmoon::bluest::android::BluestScanCallback;
-use super::device::DeviceImpl;
-use super::{JavaIterator, OptionExt};
-use crate::android::bindings::java::util::Map_Entry;
-use crate::util::defer;
-use crate::{
-    AdapterEvent, AdvertisementData, AdvertisingDevice, ConnectionEvent, Device, DeviceId, ManufacturerData, Result,
+use super::async_util::StreamUntil;
+use super::bindings::android::bluetooth::le::{
+    ScanCallback, ScanFilter_Builder, ScanResult, ScanSettings, ScanSettings_Builder,
 };
+use super::bindings::android::bluetooth::{
+    BluetoothAdapter, BluetoothDevice, BluetoothGattCallback, BluetoothManager, BluetoothProfile,
+};
+use super::bindings::android::content::Context as AndroidContext;
+use super::bindings::android::os::ParcelUuid;
+use super::bindings::java::lang::String as JString;
+use super::bindings::java::util::Map_Entry;
+use super::bindings::java::{self};
+use super::device::DeviceImpl;
+use super::event_receiver::{EventReceiver, GlobalEvent};
+use super::gatt_tree::{BluetoothGattCallbackProxy, CachedWeak, GattTree};
+use super::jni::{ByteArrayExt, Monitor, VM};
+use super::util::{defer, JavaIterator, OptionExt, UuidExt};
+use super::vm_context::{
+    android_api_level, android_context, android_has_permission, jni_get_vm, jni_set_vm,
+    jni_with_env,
+};
+use super::DeviceId;
+use crate::error::ErrorKind;
+use crate::{AdapterEvent, AdvertisementData, AdvertisingDevice, ConnectionEvent, Error, ManufacturerData, Result};
 
-struct AdapterInner {
-    manager: Global<BluetoothManager>,
-    _adapter: Global<BluetoothAdapter>,
-    le_scanner: Global<BluetoothLeScanner>,
-}
-
+/// The system's Bluetooth adapter interface.
 #[derive(Clone)]
-pub struct AdapterImpl {
+pub(crate) struct AdapterImpl {
     inner: Arc<AdapterInner>,
 }
 
-/// Creates an interface to the default Bluetooth adapter for the system.
-///
-/// # Safety
-///
-/// - The `Adapter` takes ownership of the global reference and will delete it with the `DeleteGlobalRef` JNI call when dropped. You must not do that yourself.
-pub struct AdapterConfig {
-    /// - `vm` must be a valid JNI `JavaVM` pointer to a VM that will stay alive for the entire duration the `Adapter` or any structs obtained from it are live.
-    vm: *mut java_spaghetti::sys::JavaVM,
-    /// - `manager` must be a valid global reference to an `android.bluetooth.BluetoothManager` instance, from the `java_vm` VM.
-    manager: java_spaghetti::sys::jobject,
+struct AdapterInner {
+    #[allow(unused)]
+    manager: Global<BluetoothManager>,
+    adapter: Global<BluetoothAdapter>,
+    global_event_receiver: Arc<EventReceiver>,
+    request_mtu_on_connect: bool,
+    allow_multiple_connections: bool,
 }
+
+static CONN_MUTEX: async_lock::Mutex<()> = async_lock::Mutex::new(());
+
+/// Configuration for creating an interface to the default Bluetooth adapter of the system.
+///
+/// By deafult, [ndk-context](https://docs.rs/ndk-context/0.1.1/ndk_context) is used for
+/// obtaining the JNI `JavaVM` pointer.
+///
+/// TODO: add an option for enforcing all operations of a device to lock the same mutex.
+pub struct AdapterConfig {
+    /// - `vm` must be a valid JNI `JavaVM` pointer to a VM that will stay alive for the current
+    ///   native library's lifetime. This is true for any library used by an Android application.
+    vm: *mut java_spaghetti::sys::JavaVM,
+    /// `manager` must be a valid global reference to an `android.bluetooth.BluetoothManager`
+    /// instance, from the `java_vm` VM.
+    manager: java_spaghetti::sys::jobject,
+
+    request_mtu_on_connect: bool,
+    allow_multiple_connections: bool,
+}
+
+unsafe impl Send for AdapterConfig {}
 
 impl AdapterConfig {
     /// Creates a config for the default Bluetooth adapter for the system.
     ///
+    /// You do not need to do this if you are using the `android_activity` crate for a native application.
+    ///
     /// # Safety
     ///
-    /// - `java_vm` must be a valid JNI `JavaVM` pointer to a VM that will stay alive for the entire duration the `Adapter` or any structs obtained from it are live.
-    /// - `bluetooth_manager` must be a valid global reference to an `android.bluetooth.BluetoothManager` instance, from the `java_vm` VM.
-    /// - The `Adapter` takes ownership of the global reference and will delete it with the `DeleteGlobalRef` JNI call when dropped. You must not do that yourself.
+    /// - `java_vm` must be a valid JNI `JavaVM` pointer to a VM that will stay alive for the current native
+    ///   library's lifetime. This is true for any library used by an Android application.
+    /// - `bluetooth_manager` must be a valid global reference to an `android.bluetooth.BluetoothManager`
+    ///   instance, from the `java_vm` VM.
+    /// - The `Adapter` takes ownership of the global reference and will delete it with the `DeleteGlobalRef`
+    ///   JNI call when dropped. You must not do that yourself.
     pub unsafe fn new(
         java_vm: *mut java_spaghetti::sys::JavaVM,
         bluetooth_manager: java_spaghetti::sys::jobject,
@@ -61,105 +91,366 @@ impl AdapterConfig {
         Self {
             vm: java_vm,
             manager: bluetooth_manager,
+            request_mtu_on_connect: true,
+            allow_multiple_connections: true,
         }
+    }
+
+    /// If enabled, this library will request the BLE ATT MTU to 517 bytes during [crate::Adapter::connect_device].
+    /// See <https://developer.android.com/about/versions/14/behavior-changes-all#mtu-set-to-517>.
+    ///
+    /// If disabled, [crate::Characteristic::max_write_len] may always return `18`.
+    ///
+    /// This is enabled by default; disable it if the firmware of the device to be connected is problematic.
+    pub fn request_mtu_on_connect(mut self, enabled: bool) -> Self {
+        self.request_mtu_on_connect = enabled;
+        self
+    }
+
+    /// If enabled, connections with devices already connected outside this library instance will
+    /// be permitted. Note that another `android.bluetooth.BluetoothGatt` object will not be created
+    /// if the device is already connected in the current library instance.
+    ///
+    /// This is enabled by default; this should be okay on well-implemented Android API implementations,
+    /// but disabling it might improve Android compatibility.
+    pub fn allow_multiple_connections(mut self, enabled: bool) -> Self {
+        self.allow_multiple_connections = enabled;
+        self
     }
 }
 
+impl Default for AdapterConfig {
+    fn default() -> Self {
+        jni_with_env(|env| {
+            let context = android_context().as_local(env);
+            let service_name = JString::from_env_str(env, AndroidContext::BLUETOOTH_SERVICE);
+            let manager = context
+                .getSystemService_String(service_name)
+                .unwrap()
+                .expect("Context.getSystemService() returned null for BLUETOOTH_SERVICE")
+                .cast::<BluetoothManager>()?
+                .as_global();
+            let config = unsafe { Self::new(jni_get_vm().as_raw(), manager.into_raw()) };
+            Ok::<_, Box<dyn std::error::Error>>(config)
+        })
+        .unwrap()
+    }
+}
+
+fn check_scan_permission() -> Result<(), crate::Error> {
+    let has_perm = if android_api_level() >= 31 {
+        if android_has_permission("android.permission.BLUETOOTH_SCAN") {
+            if !android_has_permission("android.permission.ACCESS_FINE_LOCATION") {
+                warn!("Please ensure `neverForLocation` is included in `android:usesPermissionFlags`.")
+            }
+            true // XXX
+        } else {
+            false
+        }
+    } else if android_api_level() >= 29 {
+        android_has_permission("android.permission.ACCESS_FINE_LOCATION")
+            && android_has_permission("android.permission.BLUETOOTH_ADMIN")
+    } else {
+        (android_has_permission("android.permission.ACCESS_COARSE_LOCATION")
+            || android_has_permission("android.permission.ACCESS_FINE_LOCATION"))
+            && android_has_permission("android.permission.BLUETOOTH_ADMIN")
+    };
+    if !has_perm {
+        return Err(crate::Error::new(
+            ErrorKind::NotAuthorized,
+            None,
+            "Bluetooth scanning permission is not granted",
+        ));
+    }
+    Ok(())
+}
+
+fn check_connection_permission() -> Result<(), crate::Error> {
+    if !android_has_permission(if android_api_level() >= 31 {
+        "android.permission.BLUETOOTH_CONNECT"
+    } else {
+        "android.permission.BLUETOOTH"
+    }) {
+        return Err(crate::Error::new(
+            ErrorKind::NotAuthorized,
+            None,
+            "Bluetooth connection permission is not granted",
+        ));
+    }
+    Ok(())
+}
+
 impl AdapterImpl {
-    /// Creates an interface to a Bluetooth adapter.
-    ///
-    /// # Safety
-    ///
-    /// In the config object:
-    ///
-    /// - `vm` must be a valid JNI `JavaVM` pointer to a VM that will stay alive for the entire duration the `Adapter` or any structs obtained from it are live.
-    /// - `manager` must be a valid global reference to an `android.bluetooth.BluetoothManager` instance, from the `java_vm` VM.
-    /// - The `Adapter` takes ownership of the global reference and will delete it with the `DeleteGlobalRef` JNI call when dropped. You must not do that yourself.
+    /// Creates an interface to a Bluetooth adapter using the default config.
+    pub async fn default() -> Option<Self> {
+        AdapterImpl::with_config(AdapterConfig::default()).await.ok()
+    }
+
+    /// Creates an interface to a Bluetooth adapter. The `vm` pointer will be ignored
+    /// if this has been called previously.
     pub async fn with_config(config: AdapterConfig) -> Result<Self> {
         unsafe {
             let vm = VM::from_raw(config.vm);
-            let manager: Global<BluetoothManager> = Global::from_raw(vm, config.manager);
+            let _ = jni_set_vm(vm);
 
-            vm.with_env(|env| {
+            let manager: Global<BluetoothManager> = Global::from_raw(vm.into(), config.manager);
+
+            jni_with_env(|env| {
                 let local_manager = manager.as_ref(env);
                 let adapter = local_manager.getAdapter()?.non_null()?;
-                let le_scanner = adapter.getBluetoothLeScanner()?.non_null()?;
-
                 Ok(Self {
                     inner: Arc::new(AdapterInner {
-                        _adapter: adapter.as_global(),
-                        le_scanner: le_scanner.as_global(),
+                        adapter: adapter.as_global(),
                         manager: manager.clone(),
+                        global_event_receiver: EventReceiver::build()?,
+                        request_mtu_on_connect: config.request_mtu_on_connect,
+                        allow_multiple_connections: config.allow_multiple_connections,
                     }),
                 })
             })
         }
     }
 
-    pub(crate) async fn events(&self) -> Result<impl Stream<Item = Result<AdapterEvent>> + Send + Unpin + '_> {
-        Ok(stream::empty()) // TODO
+    /// A stream of [AdapterEvent] which allows the application to identify when the adapter is enabled or disabled.
+    pub async fn events(
+        &self,
+    ) -> Result<impl Stream<Item = Result<AdapterEvent>> + Send + Unpin + '_> {
+        Ok(self
+            .inner
+            .global_event_receiver
+            .subscribe()
+            .await?
+            .filter_map(|event| {
+                if let GlobalEvent::AdapterStateChanged(val) = event {
+                    match val {
+                        BluetoothAdapter::STATE_ON => Some(AdapterEvent::Available),
+                        BluetoothAdapter::STATE_OFF => Some(AdapterEvent::Unavailable),
+                        _ => None, // XXX: process "turning on" and "turning off" events
+                    }
+                } else {
+                    None
+                }
+            })
+            .map(Ok))
     }
 
+    /// Asynchronously blocks until the adapter is available.
     pub async fn wait_available(&self) -> Result<()> {
+        while !self.is_available().await? {
+            let mut events = self.events().await?;
+            while let Some(Ok(event)) = events.next().await {
+                if event == AdapterEvent::Available {
+                    return Ok(());
+                }
+            }
+        }
         Ok(())
     }
 
-    /// Check if the adapter is available
+    /// Check if the adapter is available.
     pub async fn is_available(&self) -> Result<bool> {
-        Ok(true)
+        jni_with_env(|env| {
+            let adapter = self.inner.adapter.as_local(env);
+            adapter.isEnabled().map_err(|e| {
+                Error::new(ErrorKind::Internal, None, format!("isEnabled threw: {e:?}"))
+            })
+        })
     }
 
-    pub async fn open_device(&self, _id: &DeviceId) -> Result<Device> {
-        todo!()
-    }
-
-    pub async fn connected_devices(&self) -> Result<Vec<Device>> {
-        todo!()
-    }
-
-    pub async fn connected_devices_with_services(&self, _services: &[Uuid]) -> Result<Vec<Device>> {
-        todo!()
-    }
-
-    pub async fn scan<'a>(
-        &'a self,
-        _services: &'a [Uuid],
-    ) -> Result<impl Stream<Item = AdvertisingDevice> + Send + Unpin + 'a> {
-        self.inner.manager.vm().with_env(|env| {
-            let receiver = SCAN_CALLBACKS.allocate();
-            let callback = BluestScanCallback::new(env, receiver.id)?;
-            let callback_global = callback.as_global();
-            let scanner = self.inner.le_scanner.as_ref(env);
-            let settings = ScanSettings_Builder::new(env)?;
-            settings.setScanMode(ScanSettings::SCAN_MODE_LOW_LATENCY)?;
-            let settings = settings.build()?.non_null()?;
-            scanner.startScan_List_ScanSettings_ScanCallback(Null, settings, callback)?;
-
-            let guard = defer(move || {
-                self.inner.manager.vm().with_env(|env| {
-                    let callback = callback_global.as_ref(env);
-                    let scanner = self.inner.le_scanner.as_ref(env);
-                    match scanner.stopScan_ScanCallback(callback) {
-                        Ok(()) => debug!("stopped scan"),
-                        Err(e) => warn!("failed to stop scan: {:?}", e),
-                    };
-                });
-            });
-
-            Ok(Box::pin(receiver).map(move |x| {
-                let _guard = &guard;
-                x
+    /// Attempts to create the device identified by `id`.
+    pub async fn open_device(&self, id: &DeviceId) -> Result<crate::Device> {
+        if let Some(dev) = self
+            .connected_devices()
+            .await?
+            .into_iter()
+            .find(|d| &d.id() == id)
+        {
+            return Ok(dev);
+        }
+        jni_with_env(|env| {
+            let adapter = self.inner.adapter.as_local(env);
+            let device = adapter
+                .getRemoteDevice_String(JString::from_env_str(env, &id.0))
+                .map_err(|e| {
+                    Error::new(
+                        ErrorKind::Internal,
+                        None,
+                        format!("getRemoteDevice threw: {e:?}"),
+                    )
+                })?
+                .non_null()?;
+            Ok(crate::Device(DeviceImpl {
+                id: id.clone(),
+                device: device.as_global(),
+                connection: CachedWeak::new(),
+                once_connected: Arc::new(OnceLock::new()),
             }))
         })
     }
 
+    /// Finds all connected Bluetooth LE devices.
+    pub async fn connected_devices(&self) -> Result<Vec<crate::Device>> {
+        check_connection_permission()?;
+        if self.inner.allow_multiple_connections {
+            let mut device_items = Vec::new();
+            jni_with_env(|env| {
+                let manager = self.inner.manager.as_ref(env);
+                let devices = manager
+                    .getConnectedDevices(BluetoothProfile::GATT)?
+                    .non_null()?;
+                let iter_devices = JavaIterator(devices.iterator()?.non_null()?);
+
+                for device in iter_devices.filter_map(|dev| dev.cast::<BluetoothDevice>().ok()) {
+                    let id = DeviceId(
+                        device
+                            .getAddress()?
+                            .non_null()?
+                            .to_string_lossy()
+                            .trim()
+                            .to_string(),
+                    );
+                    let device_item = crate::Device(DeviceImpl {
+                        id,
+                        device: device.as_global(),
+                        connection: CachedWeak::new(),
+                        once_connected: Arc::new(OnceLock::from(())),
+                    });
+                    device_items.push(device_item);
+                }
+                Ok::<_, crate::Error>(())
+            })?;
+            for device_item in &device_items {
+                if GattTree::find_connection(&device_item.0.id).is_none() {
+                    self.connect_device(device_item).await?;
+                }
+            }
+            Ok(device_items)
+        } else {
+            GattTree::registered_devices()
+        }
+    }
+
+    /// Finds all connected devices providing any service in `service_ids`.
+    pub async fn connected_devices_with_services(
+        &self,
+        service_ids: &[Uuid],
+    ) -> Result<Vec<crate::Device>> {
+        let mut devices_found = Vec::new();
+        for device in self.connected_devices().await? {
+            device.0.discover_services().await?;
+            let device_services = device.0.services().await?;
+            if service_ids
+                .iter()
+                .any(|&id| device_services.iter().any(|serv| serv.0.uuid() == id))
+            {
+                devices_found.push(device);
+            }
+        }
+        Ok(devices_found)
+    }
+
+    /// Starts scanning for Bluetooth advertising packets.
+    pub async fn scan<'a>(
+        &'a self,
+        service_ids: &'a [Uuid],
+    ) -> Result<impl Stream<Item = AdvertisingDevice> + Send + Unpin + 'a> {
+        check_scan_permission()?;
+        let (start_receiver, stream) = jni_with_env(|env| {
+            let (start_sender, start_receiver) = async_channel::bounded(1);
+            let (device_sender, device_receiver) = async_channel::bounded(16);
+
+            let callback = ScanCallback::new_proxy(
+                env,
+                Arc::new(ScanCallbackProxy {
+                    device_sender,
+                    start_sender,
+                }),
+            )?;
+            let callback_global = callback.as_global();
+
+            let adapter = self.inner.adapter.as_ref(env);
+            let adapter_global = adapter.as_global();
+            let adapter = Monitor::new(&adapter);
+            let scanner = adapter.getBluetoothLeScanner()?.non_null()?;
+            let scanner_global = scanner.as_global();
+
+            let settings_builder = ScanSettings_Builder::new(env)?;
+            settings_builder.setScanMode(ScanSettings::SCAN_MODE_LOW_LATENCY)?;
+            let settings = settings_builder.build()?.non_null()?;
+
+            if !service_ids.is_empty() {
+                let filter_builder = ScanFilter_Builder::new(env)?;
+                let filter_list = java::util::ArrayList::new(env)?;
+                for uuid in service_ids {
+                    let uuid_string = JString::from_env_str(env, uuid.to_string());
+                    let parcel_uuid = ParcelUuid::fromString(env, uuid_string)?;
+                    filter_builder.setServiceUuid_ParcelUuid(parcel_uuid)?;
+                    let filter = filter_builder.build()?.non_null()?;
+                    filter_list.add_Object(filter)?;
+                }
+                scanner.startScan_List_ScanSettings_ScanCallback(
+                    filter_list,
+                    settings,
+                    callback,
+                )?;
+            } else {
+                scanner.startScan_List_ScanSettings_ScanCallback(Null, settings, callback)?;
+            };
+
+            let guard = defer(move || {
+                jni_with_env(|env| {
+                    let callback = callback_global.as_ref(env);
+                    let scanner = scanner_global.as_ref(env);
+                    if adapter_global.as_ref(env).isEnabled().unwrap_or(false) {
+                        match scanner.stopScan_ScanCallback(callback) {
+                            Ok(()) => debug!("stopped scan"),
+                            Err(e) => warn!("failed to stop scan: {:?}", e),
+                        };
+                    }
+                });
+            });
+
+            Ok::<_, crate::Error>((
+                start_receiver,
+                Box::pin(device_receiver).map(move |adv_dev| {
+                    let _guard = &guard;
+                    adv_dev
+                }),
+            ))
+        })?;
+
+        #[rustfmt::skip]
+        let stream = StreamUntil::create(
+            stream,
+            self.inner.global_event_receiver.subscribe().await?,
+            |event| {
+                matches!(
+                    event,
+                    GlobalEvent::DiscoveryFinished
+                        | GlobalEvent::AdapterStateChanged(BluetoothAdapter::STATE_OFF)
+                )
+            }
+        );
+
+        // Wait for scan started or failed.
+        match start_receiver.recv().await {
+            Ok(Ok(())) => Ok(stream),
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(Error::new(
+                ErrorKind::Internal,
+                None,
+                format!("receiving failed while waiting for start: {e:?}"),
+            )),
+        }
+    }
+
+    /// Finds Bluetooth devices providing any service in `services`.
     pub async fn discover_devices<'a>(
         &'a self,
         services: &'a [Uuid],
-    ) -> Result<impl Stream<Item = Result<Device>> + Send + Unpin + 'a> {
+    ) -> Result<impl Stream<Item = Result<crate::Device>> + Send + Unpin + 'a> {
         let connected = stream::iter(self.connected_devices_with_services(services).await?).map(Ok);
 
-        // try_unfold is used to ensure we do not start scanning until the connected devices have been consumed
         let advertising = Box::pin(stream::try_unfold(None, |state| async {
             let mut stream = match state {
                 Some(stream) => stream,
@@ -171,21 +462,130 @@ impl AdapterImpl {
         Ok(connected.chain(advertising))
     }
 
-    pub async fn connect_device(&self, _device: &Device) -> Result<()> {
-        // Windows manages the device connection automatically
+    /// Connects to the [`crate::Device`].
+    pub async fn connect_device(&self, device: &crate::Device) -> Result<()> {
+        check_connection_permission()?;
+        let _conn_lock = CONN_MUTEX.lock().await;
+        if device.0.is_connected().await {
+            return Ok(());
+        }
+        if !self.inner.allow_multiple_connections && self.is_actually_connected(&device.0.id())? {
+            return Err(Error::new(
+                ErrorKind::ConnectionFailed,
+                None,
+                "device is connected outside the current `android_ble` library",
+            ));
+        }
+        let callback_hdl = BluetoothGattCallbackProxy::new(device.0.id());
+        jni_with_env(|env| {
+            let adapter = self.inner.adapter.as_ref(env);
+            let _lock = Monitor::new(&adapter);
+            let device_obj = device.0.device.as_local(env);
+            let proxy = BluetoothGattCallback::new_proxy(env, callback_hdl.clone())?;
+            let gatt = device_obj
+                .connectGatt_Context_boolean_BluetoothGattCallback(
+                    android_context().as_ref(env),
+                    false,
+                    proxy,
+                )
+                .map_err(|e| {
+                    Error::new(
+                        ErrorKind::Internal,
+                        None,
+                        format!("connectGatt threw: {e:?}"),
+                    )
+                })?
+                .non_null()?
+                .as_global();
+            GattTree::register_connection(
+                &device.0.id(),
+                gatt,
+                &callback_hdl,
+                &self.inner.global_event_receiver,
+            );
+            Ok::<_, crate::Error>(())
+        })?;
+        if !self.is_actually_connected(&device.0.id())? {
+            GattTree::wait_connection_available(&device.0.id()).await?;
+        }
+        if self.inner.request_mtu_on_connect {
+            let conn = GattTree::check_connection(&device.0.id())?;
+            let mtu_lock = conn.mtu_changed_received.lock().await;
+            jni_with_env(|env| {
+                let gatt = conn.gatt.as_ref(env);
+                let gatt = Monitor::new(&gatt);
+                gatt.requestMtu(517)?;
+                Ok::<_, crate::Error>(())
+            })?;
+            let _ = mtu_lock.wait_unlock().await;
+        }
+        // validates GATT tree API objects again upon reconnection
+        if device.0.once_connected.get().is_some() {
+            let _ = device.0.discover_services().await?;
+        }
+        let _ = device.0.once_connected.set(());
         Ok(())
     }
 
-    pub async fn disconnect_device(&self, _device: &Device) -> Result<()> {
-        // Windows manages the device connection automatically
+    /// Disconnects from the [`crate::Device`].
+    pub async fn disconnect_device(&self, device: &crate::Device) -> Result<()> {
+        let _conn_lock = CONN_MUTEX.lock().await;
+        let Ok(conn) = device.0.get_connection() else {
+            return Ok(());
+        };
+        jni_with_env(|env| {
+            let adapter = self.inner.adapter.as_ref(env);
+            let _lock = Monitor::new(&adapter);
+            let gatt = &conn.gatt.as_ref(env);
+            let gatt = Monitor::new(gatt);
+            gatt.disconnect().map_err(|e| {
+                Error::new(
+                    ErrorKind::Internal,
+                    None,
+                    format!("BluetoothGatt.disconnect() threw: {e:?}"),
+                )
+            })?;
+            Ok::<_, crate::Error>(())
+        })?;
+        GattTree::deregister_connection(&device.0.id());
         Ok(())
     }
 
+    /// Monitors a device for connection/disconnection events.
     pub async fn device_connection_events<'a>(
         &'a self,
-        _device: &'a Device,
+        device: &'a crate::Device,
     ) -> Result<impl Stream<Item = ConnectionEvent> + Send + Unpin + 'a> {
-        Ok(stream::empty()) // TODO
+        Ok(StreamUntil::create(
+            GattTree::connection_events()
+                .await
+                .filter_map(|(dev_id, ev)| {
+                    if dev_id == device.0.id() {
+                        Some(ev)
+                    } else {
+                        None
+                    }
+                }),
+            self.events().await?,
+            |e| matches!(e, Ok(AdapterEvent::Unavailable)),
+        ))
+    }
+
+    // NOTE: this returns true even if the device is connected outside this crate.
+    pub(crate) fn is_actually_connected(&self, dev_id: &DeviceId) -> Result<bool> {
+        jni_with_env(|env| {
+            let manager = self.inner.manager.as_ref(env);
+            let devices = manager
+                .getConnectedDevices(BluetoothProfile::GATT)?
+                .non_null()?;
+            let iter_devices = JavaIterator(devices.iterator()?.non_null()?);
+            for device in iter_devices.filter_map(|dev| dev.cast::<BluetoothDevice>().ok()) {
+                if dev_id.0 == device.getAddress()?.non_null()?.to_string_lossy().trim() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
     }
 }
 
@@ -207,163 +607,144 @@ impl std::fmt::Debug for AdapterImpl {
     }
 }
 
-static SCAN_CALLBACKS: CallbackRouter<AdvertisingDevice> = CallbackRouter::new();
-
-struct CallbackRouter<T: Send + 'static> {
-    map: Mutex<Option<HashMap<i32, Sender<T>>>>,
-    next_id: AtomicI32,
+struct ScanCallbackProxy {
+    start_sender: async_channel::Sender<Result<()>>,
+    device_sender: async_channel::Sender<AdvertisingDevice>,
 }
 
-impl<T: Send + 'static> CallbackRouter<T> {
-    const fn new() -> Self {
-        Self {
-            map: Mutex::new(None),
-            next_id: AtomicI32::new(0),
+impl super::callback::ScanCallbackProxy for ScanCallbackProxy {
+    fn onScanFailed<'env>(&self, _env: Env<'env>, error_code: i32) {
+        let e = Error::new(
+            ErrorKind::Internal,
+            None,
+            format!("Scan failed to start with error code {error_code}"),
+        );
+        if let Err(e) = self.start_sender.try_send(Err(e)) {
+            warn!("onScanFailed failed to send error: {e:?}");
         }
     }
 
-    fn allocate(&'static self) -> CallbackReceiver<T> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (sender, receiver) = async_channel::bounded(16);
-        self.map
-            .lock()
-            .unwrap()
-            .get_or_insert_with(Default::default)
-            .insert(id, sender);
+    fn onBatchScanResults<'env>(
+        &self,
+        env: Env<'env>,
+        scan_results: Option<Ref<'env, super::bindings::java::util::List>>,
+    ) {
+        let Some(scan_results) = scan_results else {
+            warn!("onBatchScanResults: ignoring null scan_results");
+            return;
+        };
 
-        CallbackReceiver {
-            router: self,
-            id,
-            receiver,
+        if let Err(e) = self.on_scan_result_list(env, &scan_results) {
+            warn!("onBatchScanResults failed: {e:?}");
         }
     }
 
-    fn callback(&'static self, id: i32, val: T) {
-        if let Some(sender) = self.map.lock().unwrap().as_mut().unwrap().get_mut(&id) {
-            if let Err(e) = sender.send_blocking(val) {
-                warn!("failed to send scan callback: {:?}", e)
+    fn onScanResult<'env>(
+        &self,
+        env: Env<'env>,
+        _callback_type: i32,
+        scan_result: Option<Ref<'env, ScanResult>>,
+    ) {
+        let Some(scan_result) = scan_result else {
+            warn!("onScanResult: ignoring null scan_result");
+            return;
+        };
+
+        if let Err(e) = self.on_scan_result(env, &scan_result) {
+            warn!("onScanResult failed: {e:?}");
+        }
+    }
+}
+
+impl ScanCallbackProxy {
+    fn on_scan_result_list(
+        &self,
+        env: Env<'_>,
+        scan_results: &Ref<super::bindings::java::util::List>,
+    ) -> Result<()> {
+        for scan_result in JavaIterator(scan_results.iterator()?.non_null()?) {
+            let scan_result: Local<ScanResult> = scan_result.cast()?;
+            self.on_scan_result(env, &scan_result.as_ref())?;
+        }
+        Ok(())
+    }
+
+    fn on_scan_result(&self, _env: Env<'_>, scan_result: &Ref<ScanResult>) -> Result<()> {
+        let scan_record = scan_result.getScanRecord()?.non_null()?;
+        let device = scan_result.getDevice()?.non_null()?;
+
+        let address = device
+            .getAddress()?
+            .non_null()?
+            .to_string_lossy()
+            .trim()
+            .to_string();
+        let rssi = scan_result.getRssi()?;
+        let is_connectable = if android_api_level() >= 26 {
+            scan_result.isConnectable()?
+        } else {
+            true
+        };
+        let local_name = scan_record.getDeviceName()?.map(|s| s.to_string_lossy());
+        let tx_power_level = scan_record.getTxPowerLevel()?;
+
+        // Services
+        let mut services = Vec::new();
+        if let Some(uuids) = scan_record.getServiceUuids()? {
+            for uuid in JavaIterator(uuids.iterator()?.non_null()?) {
+                services.push(Uuid::from_andriod_parcel(uuid.cast()?)?)
             }
         }
-    }
-}
 
-struct CallbackReceiver<T: Send + 'static> {
-    router: &'static CallbackRouter<T>,
-    id: i32,
-    receiver: Receiver<T>,
-}
-
-impl<T: Send + 'static> Stream for CallbackReceiver<T> {
-    type Item = T;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        // safety: this is just a manually-written pin projection.
-        let receiver = unsafe { Pin::new_unchecked(&mut self.get_unchecked_mut().receiver) };
-        receiver.poll_next(cx)
-    }
-}
-
-impl<T: Send> Drop for CallbackReceiver<T> {
-    fn drop(&mut self) {
-        self.router.map.lock().unwrap().as_mut().unwrap().remove(&self.id);
-    }
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_github_alexmoon_bluest_android_BluestScanCallback_nativeOnScanResult(
-    env: Env<'_>,
-    _class: *mut (), // self class, ignore
-    id: i32,
-    callback_type: i32,
-    scan_result: Arg<ScanResult>,
-) {
-    if let Err(e) = on_scan_result(env, id, callback_type, scan_result) {
-        warn!("on_scan_result failed: {:?}", e);
-    }
-}
-
-fn convert_uuid(uuid: Local<'_, ParcelUuid>) -> Result<Uuid> {
-    let uuid = uuid.getUuid()?.non_null()?;
-    let lsb = uuid.getLeastSignificantBits()? as u64;
-    let msb = uuid.getMostSignificantBits()? as u64;
-    Ok(Uuid::from_u64_pair(msb, lsb))
-}
-
-#[no_mangle]
-fn on_scan_result(env: Env<'_>, id: i32, callback_type: i32, scan_result: Arg<ScanResult>) -> Result<()> {
-    let scan_result = unsafe { scan_result.into_ref(env) }.non_null()?;
-
-    tracing::info!("got callback! {} {}", id, callback_type);
-
-    let scan_record = scan_result.getScanRecord()?.non_null()?;
-    let device = scan_result.getDevice()?.non_null()?;
-
-    let address = device.getAddress()?.non_null()?.to_string_lossy();
-    let rssi = scan_result.getRssi()?;
-    let is_connectable = scan_result.isConnectable()?;
-    let local_name = scan_record.getDeviceName()?.map(|s| s.to_string_lossy());
-    let tx_power_level = scan_record.getTxPowerLevel()?;
-
-    // Services
-    let mut services = Vec::new();
-    if let Some(uuids) = scan_record.getServiceUuids()? {
-        for uuid in JavaIterator(uuids.iterator()?.non_null()?) {
-            services.push(convert_uuid(uuid.cast()?)?)
+        // Service data
+        let mut service_data = HashMap::new();
+        let sd = scan_record.getServiceData()?.non_null()?;
+        let sd = sd.entrySet()?.non_null()?;
+        for entry in JavaIterator(sd.iterator()?.non_null()?) {
+            let entry: Local<Map_Entry> = entry.cast()?;
+            let key: Local<ParcelUuid> = entry.getKey()?.non_null()?.cast()?;
+            let val: Local<ByteArray> = entry.getValue()?.non_null()?.cast()?;
+            service_data.insert(Uuid::from_andriod_parcel(key)?, val.as_vec_u8());
         }
+
+        // Manufacturer data
+        let mut manufacturer_data = None;
+        let msd = scan_record.getManufacturerSpecificData()?.non_null()?;
+        if msd.size()? != 0 {
+            let val: Local<'_, ByteArray> = msd.valueAt(0)?.non_null()?.cast()?;
+            manufacturer_data = Some(ManufacturerData {
+                company_id: msd.keyAt(0)? as _,
+                data: val.as_vec_u8(),
+            });
+        }
+
+        let device_id = DeviceId(address);
+
+        let d = AdvertisingDevice {
+            device: crate::Device(DeviceImpl {
+                id: device_id.clone(),
+                device: device.as_global(),
+                connection: CachedWeak::new(),
+                once_connected: Arc::new(if GattTree::find_connection(&device_id).is_none() {
+                    OnceLock::new()
+                } else {
+                    OnceLock::from(())
+                }),
+            }),
+            adv_data: AdvertisementData {
+                is_connectable,
+                local_name,
+                manufacturer_data,
+                service_data,
+                services,
+                tx_power_level: Some(tx_power_level as _),
+            },
+            rssi: Some(rssi as _),
+        };
+
+        self.start_sender.try_send(Ok(())).ok();
+        self.device_sender.try_send(d).ok();
+
+        Ok(())
     }
-
-    // Service data
-    let mut service_data = HashMap::new();
-    let sd = scan_record.getServiceData()?.non_null()?;
-    let sd = sd.entrySet()?.non_null()?;
-    for entry in JavaIterator(sd.iterator()?.non_null()?) {
-        let entry: Local<Map_Entry> = entry.cast()?;
-        let key: Local<ParcelUuid> = entry.getKey()?.non_null()?.cast()?;
-        let val: Local<ByteArray> = entry.getValue()?.non_null()?.cast()?;
-        service_data.insert(convert_uuid(key)?, val.as_vec().into_iter().map(|i| i as u8).collect());
-    }
-
-    // Manufacturer data
-    let mut manufacturer_data = None;
-    let msd = scan_record.getManufacturerSpecificData()?.non_null()?;
-    // TODO there can be multiple manufacturer data entries, but the bluest API only supports one. So grab just the first.
-    if msd.size()? != 0 {
-        let val: Local<'_, ByteArray> = msd.valueAt(0)?.non_null()?.cast()?;
-        manufacturer_data = Some(ManufacturerData {
-            company_id: msd.keyAt(0)? as _,
-            data: val.as_vec().into_iter().map(|i| i as u8).collect(),
-        });
-    }
-
-    let device_id = DeviceId(address);
-
-    let d = AdvertisingDevice {
-        device: Device(DeviceImpl {
-            id: device_id,
-            device: device.as_global(),
-        }),
-        adv_data: AdvertisementData {
-            is_connectable,
-            local_name,
-            manufacturer_data, // TODO, SparseArray is cursed.
-            service_data,
-            services,
-            tx_power_level: Some(tx_power_level as _),
-        },
-        rssi: Some(rssi as _),
-    };
-    SCAN_CALLBACKS.callback(id, d);
-
-    Ok(())
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_github_alexmoon_bluest_android_BluestScanCallback_nativeOnScanFailed(
-    _env: Env<'_>,
-    _class: *mut (), // self class, ignore
-    id: i32,
-    error_code: i32,
-) {
-    tracing::error!("got scan fail! {} {}", id, error_code);
-    todo!()
 }

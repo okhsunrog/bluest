@@ -28,6 +28,16 @@ impl Adapter {
             .map(Adapter)
     }
 
+    /// Creates an interface to a Bluetooth adapter using the default config.
+    #[inline]
+    #[cfg(target_os = "android")]
+    pub async fn default() -> Result<Self> {
+        match sys::adapter::AdapterImpl::default().await {
+            Some(adapter) => Ok(Adapter(adapter)),
+            None => Err(crate::Error::from(crate::error::ErrorKind::AdapterUnavailable)),
+        }
+    }
+
     /// A stream of [`AdapterEvent`] which allows the application to identify when the adapter is enabled or disabled.
     #[inline]
     pub async fn events(&self) -> Result<impl Stream<Item = Result<AdapterEvent>> + Send + Unpin + '_> {
